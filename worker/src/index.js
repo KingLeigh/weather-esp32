@@ -33,7 +33,14 @@ const KV_TTL_SNOW = 26 * 3600;
 // behavior when they're absent.
 const STALE_AFTER_WEATHER = 3600;
 const STALE_AFTER_SNOW = 26 * 3600;
-const MAX_LOCATIONS = 5;
+const MAX_LOCATIONS = 8;
+// Carousels: a device ID that rotates through existing locations' cached
+// PNGs by wall-clock slot. Slot lengths are multiples of the device's 10-min
+// wake so every member gets an equal number of wakes (a 15-min slot would
+// alternate 1 and 2 wakes per member).
+const CAROUSEL_SLOT_OPTIONS = [10, 20, 30, 60];
+const DEFAULT_CAROUSEL_SLOT_MINUTES = 20;
+const MAX_CAROUSELS = 3;
 const MIN_POLL_MINUTES = 3;
 const DEFAULT_POLL_MINUTES = 5;
 
@@ -58,10 +65,23 @@ export default {
       const zip = zipMatch[1];
       const locations = await getLocations(env);
       const loc = locations.find((l) => l.zip === zip);
-      if (!loc) {
-        return new Response(`Unknown zip code: ${zip}`, { status: 404 });
+      if (loc) return serveWeatherPng(env, loc);
+
+      // Not a location — maybe a carousel. The device can't tell the
+      // difference: it gets the current member's PNG and headers (incl. that
+      // member's X-Data-Age / X-Stale-After), so no firmware change is needed.
+      const carousel = (await getCarousels(env)).find((c) => c.zip === zip);
+      if (carousel) {
+        const member = currentCarouselMember(carousel, locations);
+        if (!member) {
+          return new Response(`Carousel ${zip} has no valid members`, { status: 404 });
+        }
+        const res = await serveWeatherPng(env, member);
+        const out = new Response(res.body, res);
+        out.headers.set('X-Carousel-Member', member.zip);
+        return out;
       }
-      return serveWeatherPng(env, loc);
+      return new Response(`Unknown zip code: ${zip}`, { status: 404 });
     }
 
     // GET /weather/{zip}.json — debug: returns the transformed weather data
@@ -74,6 +94,11 @@ export default {
       const locations = await getLocations(env);
       const loc = locations.find((l) => l.zip === zip);
       if (!loc) {
+        const carousel = (await getCarousels(env)).find((c) => c.zip === zip);
+        if (carousel) {
+          const member = currentCarouselMember(carousel, locations);
+          return jsonResponse({ carousel, currentMember: member ? member.zip : null });
+        }
         return new Response(`Unknown zip code: ${zip}`, { status: 404 });
       }
       try {
@@ -100,7 +125,8 @@ export default {
     if (url.pathname === '/admin/data' && request.method === 'GET') {
       const locations = await getLocations(env);
       const pollInterval = await getPollInterval(env);
-      return jsonResponse({ locations, pollInterval });
+      const carousels = await getCarousels(env);
+      return jsonResponse({ locations, carousels, pollInterval });
     }
 
     // GET /locations — slim public list used by the firmware setup flow.
@@ -108,7 +134,8 @@ export default {
     // the location dropdown (so users pick from registered zips, not type).
     if (url.pathname === '/locations' && request.method === 'GET') {
       const locations = await getLocations(env);
-      const slim = locations.map((l) => ({ zip: l.zip, label: l.label }));
+      const carousels = await getCarousels(env);
+      const slim = [...locations, ...carousels].map((l) => ({ zip: l.zip, label: l.label }));
       return jsonResponse(slim);
     }
 
@@ -127,7 +154,7 @@ export default {
 
     // Root info page
     if (url.pathname === '/') {
-      const locations = await getLocations(env);
+      const locations = [...await getLocations(env), ...await getCarousels(env)];
       const locationList = locations.length > 0
         ? locations.map((l) =>
             `<li><a href="/weather/${l.zip}.png">/weather/${l.zip}.png</a> — ${l.label}</li>`
@@ -285,6 +312,24 @@ async function getPollInterval(env) {
   return stored ? parseInt(stored) : DEFAULT_POLL_MINUTES;
 }
 
+// Carousels live under their own KV key, apart from `locations`, so the cron
+// never renders them and they don't count toward MAX_LOCATIONS. Shape:
+// { zip, label, members: [zip, ...], slot_minutes }.
+async function getCarousels(env) {
+  return (await env.WEATHER_KV.get('carousels', 'json')) || [];
+}
+
+/** The location a carousel shows right now: wall-clock slot index modulo the
+ * members that still exist (removed members are skipped, not errors). */
+function currentCarouselMember(carousel, locations, now = Date.now()) {
+  const members = carousel.members
+    .map((zip) => locations.find((l) => l.zip === zip))
+    .filter(Boolean);
+  if (members.length === 0) return null;
+  const slotMs = (carousel.slot_minutes || DEFAULT_CAROUSEL_SLOT_MINUTES) * 60 * 1000;
+  return members[Math.floor(now / slotMs) % members.length];
+}
+
 // ─── admin POST handler ──────────────────────────────────────────────────────
 
 async function handleAdminPost(request, env) {
@@ -307,7 +352,7 @@ async function handleAdminPost(request, env) {
     if (locations.length >= MAX_LOCATIONS) {
       return jsonResponse({ error: `Maximum ${MAX_LOCATIONS} locations allowed` }, 400);
     }
-    if (locations.find((l) => l.zip === zip)) {
+    if (locations.find((l) => l.zip === zip) || (await getCarousels(env)).find((c) => c.zip === zip)) {
       return jsonResponse({ error: `Zip ${zip} already exists` }, 400);
     }
 
@@ -374,7 +419,54 @@ async function handleAdminPost(request, env) {
       env.WEATHER_KV.delete(`render_hash:${zip}`),
       ...snowStateKeys(zip).map((k) => env.WEATHER_KV.delete(k)),
     ]);
-    return jsonResponse({ ok: true, locations });
+
+    // Drop the removed location from any carousel that listed it.
+    const carousels = await getCarousels(env);
+    if (carousels.some((c) => c.members.includes(zip))) {
+      for (const c of carousels) c.members = c.members.filter((m) => m !== zip);
+      await env.WEATHER_KV.put('carousels', JSON.stringify(carousels));
+    }
+    return jsonResponse({ ok: true, locations, carousels });
+  }
+
+  if (action === 'add_carousel') {
+    const { zip, label } = body;
+    const members = Array.isArray(body.members) ? [...new Set(body.members.map(String))] : [];
+    const slot = parseInt(body.slot_minutes, 10) || DEFAULT_CAROUSEL_SLOT_MINUTES;
+    // The device's setup portal only accepts 5-character IDs and the PNG
+    // route only matches digits.
+    if (!/^\d{5}$/.test(zip || '')) {
+      return jsonResponse({ error: 'Device ID must be exactly 5 digits' }, 400);
+    }
+    if (!CAROUSEL_SLOT_OPTIONS.includes(slot)) {
+      return jsonResponse({ error: `slot_minutes must be one of ${CAROUSEL_SLOT_OPTIONS.join(', ')}` }, 400);
+    }
+    const locations = await getLocations(env);
+    const carousels = await getCarousels(env);
+    if (carousels.length >= MAX_CAROUSELS) {
+      return jsonResponse({ error: `Maximum ${MAX_CAROUSELS} carousels allowed` }, 400);
+    }
+    if (locations.find((l) => l.zip === zip) || carousels.find((c) => c.zip === zip)) {
+      return jsonResponse({ error: `Zip ${zip} already exists` }, 400);
+    }
+    if (members.length < 2) {
+      return jsonResponse({ error: 'Pick at least 2 locations for a carousel' }, 400);
+    }
+    const unknown = members.filter((m) => !locations.find((l) => l.zip === m));
+    if (unknown.length) {
+      return jsonResponse({ error: `Unknown member location(s): ${unknown.join(', ')}` }, 400);
+    }
+    carousels.push({ zip, label: label || `Carousel ${zip}`, members, slot_minutes: slot });
+    await env.WEATHER_KV.put('carousels', JSON.stringify(carousels));
+    return jsonResponse({ ok: true, carousels });
+  }
+
+  if (action === 'remove_carousel') {
+    const { zip } = body;
+    if (!zip) return jsonResponse({ error: 'zip is required' }, 400);
+    const carousels = (await getCarousels(env)).filter((c) => c.zip !== zip);
+    await env.WEATHER_KV.put('carousels', JSON.stringify(carousels));
+    return jsonResponse({ ok: true, carousels });
   }
 
   if (action === 'set_poll_interval') {

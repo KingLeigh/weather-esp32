@@ -74,6 +74,27 @@ export function adminPageHtml() {
     <div id="add-error" class="error"></div>
   </form>
 
+  <h2>Carousels</h2>
+  <div class="detail" style="color:#666;font-size:14px;margin-bottom:8px">A carousel is a device ID that rotates through existing locations' already-rendered PNGs on a fixed schedule. Point a device at it like any other location.</div>
+  <div id="carousels"><span class="empty">Loading...</span></div>
+
+  <h3 style="margin:16px 0 8px;font-size:15px;color:#555">Add Carousel</h3>
+  <form id="carousel-form">
+    <div class="row">
+      <input id="car-zip" placeholder="Device ID (5 digits, e.g. 90001)" required>
+      <input id="car-label" placeholder="Label (e.g. Snow Carousel)">
+      <select id="car-slot">
+        <option value="10">Rotate every 10 min</option>
+        <option value="20" selected>Rotate every 20 min</option>
+        <option value="30">Rotate every 30 min</option>
+        <option value="60">Rotate every 60 min</option>
+      </select>
+    </div>
+    <div id="car-members"></div>
+    <button type="submit" class="btn-add">Add Carousel</button>
+    <div id="car-error" class="error"></div>
+  </form>
+
   <h2>Polling Frequency</h2>
   <form id="poll-form">
     <div class="row">
@@ -91,16 +112,18 @@ export function adminPageHtml() {
   <div id="usage" class="usage" style="display:none"></div>
 
   <script>
-    let state = { locations: [], pollInterval: 5 };
+    let state = { locations: [], carousels: [], pollInterval: 5 };
 
     async function load() {
       const res = await fetch('/admin/data');
       state = await res.json();
+      state.carousels = state.carousels || [];
       render();
     }
 
     function render() {
       renderLocations();
+      renderCarousels();
       renderPollInterval();
       renderUsage();
     }
@@ -130,6 +153,63 @@ export function adminPageHtml() {
       \`;
       }).join('');
     }
+
+    function labelFor(zip) {
+      const loc = state.locations.find(l => l.zip === zip);
+      return loc ? loc.label + ' (' + zip + ')' : zip + ' (missing)';
+    }
+
+    function renderCarousels() {
+      const el = document.getElementById('carousels');
+      el.innerHTML = state.carousels.length === 0
+        ? '<span class="empty">No carousels configured.</span>'
+        : state.carousels.map(c => \`
+        <div class="card">
+          <div class="label">\${c.label} (\${c.zip}) — ⟳ every \${c.slot_minutes} min</div>
+          <div class="detail">\${c.members.map(labelFor).join(' → ') || '(no members)'}</div>
+          <div class="detail">
+            <a class="preview-link" href="/weather/\${c.zip}.png" target="_blank">Preview current PNG</a>
+          </div>
+          <div class="actions">
+            <button class="btn-remove" onclick="removeCarousel('\${c.zip}')">Remove</button>
+          </div>
+        </div>\`).join('');
+
+      // Member picker: snow locations pre-checked, since that's the main use.
+      document.getElementById('car-members').innerHTML = state.locations.map(l => \`
+        <label class="checkbox-label"><input type="checkbox" class="car-member" value="\${l.zip}" \${l.type === 'snow' ? 'checked' : ''}>
+          \${l.label} (\${l.zip})\${l.type === 'snow' ? ' — ❄' : ''}</label>\`).join('');
+    }
+
+    async function removeCarousel(zip) {
+      if (!confirm('Remove carousel ' + zip + '?')) return;
+      const result = await post({ action: 'remove_carousel', zip });
+      if (result.ok) {
+        state.carousels = result.carousels;
+        render();
+      }
+    }
+
+    document.getElementById('carousel-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = document.getElementById('car-error');
+      errEl.textContent = '';
+      const members = [...document.querySelectorAll('.car-member:checked')].map(cb => cb.value);
+      const result = await post({
+        action: 'add_carousel',
+        zip: document.getElementById('car-zip').value.trim(),
+        label: document.getElementById('car-label').value.trim(),
+        slot_minutes: parseInt(document.getElementById('car-slot').value),
+        members,
+      });
+      if (result.error) {
+        errEl.textContent = result.error;
+      } else {
+        state.carousels = result.carousels;
+        document.getElementById('carousel-form').reset();
+        render();
+      }
+    });
 
     function renderPollInterval() {
       document.getElementById('poll-interval').value = String(state.pollInterval);
@@ -185,6 +265,7 @@ export function adminPageHtml() {
       const result = await post({ action: 'remove_location', zip });
       if (result.ok) {
         state.locations = result.locations;
+        state.carousels = result.carousels || state.carousels;
         render();
       }
     }
