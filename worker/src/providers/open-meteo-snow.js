@@ -9,11 +9,15 @@
  *      → the 15 daily bars (7 actual, today + 7 forecast) and the location's
  *      IANA timezone.
  *
- *   2. snow_total:{zip}  — season-to-date ACTUALS through yesterday.
- *      Normally advanced by appending the past-days bars from the same
- *      forecast call (self-healing for gaps up to 7 days); a larger gap or a
- *      missing key triggers a full re-sync from the archive API, bridged with
- *      the past-days bars across the archive's ~5-day publication lag.
+ *   2. Season-to-date ACTUALS through yesterday — recomputed from the archive
+ *      API on every render (1 call/day), so the total comes from the same
+ *      source as the baseline below and can't drift from it. Any trailing
+ *      days the archive hasn't published yet are bridged with the past-days
+ *      bars. (Previously the total was stored in KV and advanced by appending
+ *      the forecast API's past days; under Open-Meteo's default model mix
+ *      those came from HRRR's run starts in North America, which read far
+ *      lower than every other source — Breckenridge drifted 25% low in seven
+ *      weeks.)
  *
  *   3. snow_baseline:{zip}  — the 15-prior-season median cumulative snowfall
  *      per day-of-season (Oct 1 = day 0), computed from one archive call when
@@ -30,6 +34,15 @@
 
 const FORECAST_URL = 'https://api.open-meteo.com/v1/forecast';
 const ARCHIVE_URL = 'https://archive-api.open-meteo.com/v1/archive';
+
+// One model for every bar, past and forecast. Open-Meteo's default
+// ('best_match') stitches models by lead time and region — in North America
+// the past days come from HRRR's first hours and days 3+ from GFS — so past
+// bars and forecast bars weren't comparable, and HRRR's past days read
+// roughly half of what GFS had forecast for the same days. ECMWF IFS (9 km)
+// is global (same model for every resort) and tracked the archive closely
+// in a 40-day check.
+const BARS_MODEL = 'ecmwf_ifs';
 
 const PAST_DAYS = 7;
 const FORECAST_DAYS = 8; // today + 7
@@ -107,7 +120,7 @@ async function fetchForecastWindow(loc) {
     // NB: precipitation_unit is what converts snowfall_sum to inches — there
     // is NO snowfall_unit parameter (the API silently ignores unknown params
     // and returns cm). Verified against the response's daily_units field.
-    `&precipitation_unit=inch&timezone=auto`;
+    `&precipitation_unit=inch&timezone=auto&models=${BARS_MODEL}`;
   const data = await fetchJson(url);
   const days = data.daily.time.map((date, i) => ({
     date,
@@ -173,45 +186,28 @@ async function getBaseline(env, loc, seasonStart) {
 
 // ─── season-to-date total (actuals through yesterday) ───────────────────────
 
-async function getSeasonTotal(env, loc, seasonStart, today, pastDays) {
-  const key = `snow_total:${loc.zip}`;
+async function getSeasonTotal(loc, seasonStart, today, pastDays) {
   const yesterday = addDays(today, -1);
-  let state = await env.WEATHER_KV.get(key, 'json');
+  let total = 0;
+  let through = addDays(seasonStart, -1); // nothing counted yet
+  if (yesterday < seasonStart) return { total, through };
 
-  // A stored total is usable if it's this season's and the past-days window
-  // can bridge it to yesterday (gap ≤ PAST_DAYS). Otherwise re-sync from the
-  // archive: it reaches to within ~5 days of now, and the same past-days
-  // window bridges the rest.
-  const usable = state && state.seasonStart === seasonStart &&
-    daysBetween(state.through, yesterday) <= PAST_DAYS;
-
-  if (!usable) {
-    let total = 0;
-    let through = addDays(seasonStart, -1); // nothing counted yet
-    if (yesterday >= seasonStart) {
-      const archive = await fetchArchiveDaily(loc, seasonStart, yesterday);
-      for (let d = seasonStart; d <= yesterday; d = addDays(d, 1)) {
-        if (archive[d] == null) break; // hit the publication lag
-        total += archive[d];
-        through = d;
-      }
-    }
-    state = { seasonStart, total, through };
+  // Archive first, up to its publication edge…
+  const archive = await fetchArchiveDaily(loc, seasonStart, yesterday);
+  for (let d = seasonStart; d <= yesterday; d = addDays(d, 1)) {
+    if (archive[d] == null) break;
+    total += archive[d];
+    through = d;
   }
-
-  // Append from the forecast call's past days (model analysis): everything
-  // after `through`, up to yesterday. Days the window can't see (shouldn't
-  // happen given the `usable` check) stay uncounted rather than guessed.
+  // …then bridge any unpublished trailing days with the past-days bars.
+  // Days neither source covers stay uncounted rather than guessed.
   const byDate = Object.fromEntries(pastDays.map((d) => [d.date, d.in]));
-  for (let d = addDays(state.through, 1); d <= yesterday; d = addDays(d, 1)) {
+  for (let d = addDays(through, 1); d <= yesterday; d = addDays(d, 1)) {
     if (byDate[d] == null) break;
-    state.total += byDate[d];
-    state.through = d;
+    total += byDate[d];
+    through = d;
   }
-  state.total = Math.round(state.total * 10) / 10;
-
-  await env.WEATHER_KV.put(key, JSON.stringify(state));
-  return state;
+  return { total: Math.round(total * 10) / 10, through };
 }
 
 // ─── public API ──────────────────────────────────────────────────────────────
@@ -232,7 +228,7 @@ export async function fetchSnowReport(env, loc) {
   const pastDays = days.filter((d) => d.date < today);
   const [baseline, totalState] = await Promise.all([
     getBaseline(env, loc, seasonStart),
-    getSeasonTotal(env, loc, seasonStart, today, pastDays),
+    getSeasonTotal(loc, seasonStart, today, pastDays),
   ]);
 
   // Median over the same elapsed window: days fully in the books, i.e.
