@@ -28,7 +28,7 @@
 //   - Hero (2026-12-12): resort name + elevation/date on a title line, then
 //     four equal stats across the full width — last 7 days, next 7 days,
 //     this season, % of median. The 7-day totals are sums of the visible
-//     bars (solid bars; dotted bars after today), so they always agree with
+//     bars (solid bars; all dotted bars incl. today), so they always agree with
 //     the chart, even though the season total comes from the archive.
 
 // eslint-disable-next-line no-unused-vars
@@ -178,11 +178,12 @@ export function SnowFrame({ data }) {
   const pctStr = data.pct_of_typical == null ? '—' : String(data.pct_of_typical);
 
   // 7-day totals, summed from the bars the chart shows. "Last 7" = the solid
-  // (actual) bars; "next 7" = the dotted bars AFTER today — today's own bar
-  // is excluded so the label means what it says (7 days, not 8).
+  // (actual) bars; "next 7" = every dotted bar, i.e. today's projection plus
+  // the 7 days after it. Today is included so its snow is never missing from
+  // both totals (it moves into "last 7" once it becomes an actual).
   const sumIn = (bs) => String(Math.round(bs.reduce((a, b) => a + b.in, 0)));
   const last7 = sumIn(data.bars.filter((b) => !b.forecast));
-  const next7 = sumIn(data.bars.filter((b) => b.forecast && b.date > data.date));
+  const next7 = sumIn(data.bars.filter((b) => b.forecast));
 
   return (
     <div style={{
