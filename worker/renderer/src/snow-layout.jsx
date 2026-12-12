@@ -25,7 +25,11 @@
 //     Today is dotted, and marked only by its bold weekday label.
 //   - Chart scale is FIXED at 12" so a quiet week can't inflate a 1.8"
 //     dusting into a "big storm"; it expands only when a day exceeds 12".
-//   - Hero: season total (actuals) + "% of median" as equal-size stats.
+//   - Hero (2026-12-12): resort name + elevation/date on a title line, then
+//     four equal stats across the full width — last 7 days, next 7 days,
+//     this season, % of median. The 7-day totals are sums of the visible
+//     bars (solid bars; dotted bars after today), so they always agree with
+//     the chart, even though the season total comes from the archive.
 
 // eslint-disable-next-line no-unused-vars
 import React from 'react';
@@ -59,14 +63,18 @@ function SnowChart({ bars }) {
 
   // Scale: FIXED 12" ceiling so bar height has stable meaning week to week —
   // a quiet fortnight must not auto-zoom a 1.8" dusting into a "big storm".
-  // Only a day genuinely over 12" expands the scale (snapped to the gridline
-  // step), so nothing ever clips. Gridlines every 4" keep the chart airy; the
-  // per-bar value labels carry the exact numbers.
+  // Only a big day expands the scale (snapped to the gridline step), so
+  // nothing ever clips. The tallest bar may fill at most LABEL_HEADROOM of
+  // the chart: its value label sits ~30px above the bar top, and without the
+  // headroom it would poke out of the chart into the hero stats' labels.
+  // Gridlines every 4" keep the chart airy; the per-bar value labels carry
+  // the exact numbers.
   const GRID_STEP = 4;
   const SCALE_FLOOR_IN = 12;
+  const LABEL_HEADROOM = 0.84;
   const maxIn = Math.max(
     SCALE_FLOOR_IN,
-    Math.ceil(Math.max(...bars.map((b) => b.in)) / GRID_STEP) * GRID_STEP,
+    Math.ceil(Math.max(...bars.map((b) => b.in)) / LABEL_HEADROOM / GRID_STEP) * GRID_STEP,
   );
   const hFor = (inches) =>
     inches > 0 ? Math.max(MIN_BAR_PX, (inches / maxIn) * usableH) : 0;
@@ -147,14 +155,14 @@ function SnowChart({ bars }) {
 // ─── hero ────────────────────────────────────────────────────────────────────
 
 // `size` sets the number's font size; the unit scales with it.
-function Stat({ value, unit, label, size = 96 }) {
+function Stat({ value, unit, label, size = 80, align = 'flex-end' }) {
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', alignItems: align }}>
       <div style={{ display: 'flex', flexDirection: 'row', alignItems: 'flex-end' }}>
         <div style={{ fontSize: size, fontWeight: 700, color: FG, lineHeight: 1 }}>{value}</div>
-        <div style={{ fontSize: Math.round(size * 0.42), fontWeight: 700, color: FG_MUTED, paddingBottom: 6, paddingLeft: 6 }}>{unit}</div>
+        <div style={{ fontSize: Math.round(size * 0.42), fontWeight: 700, color: FG_MUTED, paddingBottom: 5, paddingLeft: 5 }}>{unit}</div>
       </div>
-      <div style={{ fontSize: 28, color: FG_MUTED, paddingTop: 6 }}>{label}</div>
+      <div style={{ fontSize: 24, color: FG_MUTED, paddingTop: 4 }}>{label}</div>
     </div>
   );
 }
@@ -169,6 +177,13 @@ export function SnowFrame({ data }) {
   // nonsense percentage when the median-to-date isn't meaningful yet.
   const pctStr = data.pct_of_typical == null ? '—' : String(data.pct_of_typical);
 
+  // 7-day totals, summed from the bars the chart shows. "Last 7" = the solid
+  // (actual) bars; "next 7" = the dotted bars AFTER today — today's own bar
+  // is excluded so the label means what it says (7 days, not 8).
+  const sumIn = (bs) => String(Math.round(bs.reduce((a, b) => a + b.in, 0)));
+  const last7 = sumIn(data.bars.filter((b) => !b.forecast));
+  const next7 = sumIn(data.bars.filter((b) => b.forecast && b.date > data.date));
+
   return (
     <div style={{
       display: 'flex', flexDirection: 'column',
@@ -176,22 +191,24 @@ export function SnowFrame({ data }) {
       fontFamily: 'FiraSans',
     }}>
       <div style={{
-        display: 'flex', flexDirection: 'row', justifyContent: 'space-between',
-        padding: `36px ${PAGE_PADDING_X}px 0 ${PAGE_PADDING_X}px`, height: 250,
+        display: 'flex', flexDirection: 'column',
+        padding: `28px ${PAGE_PADDING_X}px 0 ${PAGE_PADDING_X}px`, height: 250,
       }}>
-        <div style={{ display: 'flex', flexDirection: 'column' }}>
-          <div style={{ fontSize: 64, fontWeight: 700, color: FG, lineHeight: 1.05 }}>
+        {/* Title line: name left, elevation · date right. Giving the name its
+            own line keeps long resort names from squeezing the stats. */}
+        <div style={{ display: 'flex', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end' }}>
+          <div style={{ fontSize: 56, fontWeight: 700, color: FG, lineHeight: 1.05 }}>
             {data.resort}
           </div>
-          <div style={{ fontSize: 30, color: FG_MUTED, paddingTop: 10 }}>
+          <div style={{ fontSize: 28, color: FG_MUTED, paddingBottom: 6 }}>
             {`${elevStr} · ${dateStr}`}
           </div>
         </div>
-        <div style={{ display: 'flex', flexDirection: 'row' }}>
-          <div style={{ display: 'flex', paddingRight: 56 }}>
-            <Stat value={String(data.season_total_in)} unit={'in'} label={'this season'} size={96} />
-          </div>
-          <Stat value={pctStr} unit={'%'} label={'of median'} size={96} />
+        <div style={{ display: 'flex', flexDirection: 'row', justifyContent: 'space-between', paddingTop: 26 }}>
+          <Stat value={last7} unit={'in'} label={'last 7 days'} align={'flex-start'} />
+          <Stat value={next7} unit={'in'} label={'next 7 days'} align={'flex-start'} />
+          <Stat value={String(data.season_total_in)} unit={'in'} label={'this season'} />
+          <Stat value={pctStr} unit={'%'} label={'of median'} />
         </div>
       </div>
       <SnowChart bars={data.bars} />
